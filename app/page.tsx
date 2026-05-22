@@ -1,22 +1,30 @@
 ﻿"use client";
 
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, TouchEvent, useEffect, useMemo, useRef, useState } from "react";
+import Image from "next/image";
 import {
   createDefaultChild,
   DEFAULT_DATA,
+  LEVEL_UNLOCKS,
   normalizeChild,
   normalizeHabit,
+  normalizePet,
+  PET_FORMS,
+  PET_SPECIES,
   STORAGE_KEY,
   TEMPLATE_LIBRARY,
   type AppData,
   type ChildProfile,
   type HistoryItem,
   type Habit,
+  type PetActionId,
+  type PetForm,
+  type PetState,
   type Reward,
 } from "../lib/habits-data";
 
 function getToday(): string {
-  return new Date().toISOString().slice(0, 10);
+  return toDateKey(new Date());
 }
 
 function levelOf(points: number): number {
@@ -40,7 +48,21 @@ function formatTime(date: Date): string {
 }
 
 const FOCUS_MINUTES_PER_COMPLETE = 10;
+const PET_DECAY_HUNGER_PER_HOUR = 10;
+const PET_DECAY_MOOD_PER_HOUR = 6;
+const PET_GROWTH_FOR_EVOLVE = 100;
+const PET_HISTORY_LIMIT = 80;
+const PET_DB_NAME = "child_habit_pet_db";
+const PET_DB_VERSION = 1;
+const PET_DB_STORE = "pet_state_records";
 type FocusRange = "day" | "week" | "month" | "year";
+type PetFx = "" | "interact" | "feed" | "evolve";
+
+type PetSnapshotRecord = {
+  childId: string;
+  pet: PetState;
+  updatedAt: string;
+};
 
 type FocusPoint = {
   label: string;
@@ -296,10 +318,10 @@ function loadData(): AppData {
     return structuredClone(DEFAULT_DATA);
   }
 
-  const raw = window.localStorage.getItem(STORAGE_KEY);
-  if (!raw) return structuredClone(DEFAULT_DATA);
-
   try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return structuredClone(DEFAULT_DATA);
+
     const parsed = JSON.parse(raw) as Partial<AppData> &
       Partial<ChildProfile> & {
         children?: Partial<ChildProfile>[];
@@ -355,12 +377,149 @@ function doneCountOfToday(child: ChildProfile): number {
   return child.habits.filter((h) => h.completedDate === today).length;
 }
 
+function clampStat(value: number): number {
+  return Math.min(100, Math.max(0, Math.floor(value)));
+}
+
+function getPetById(speciesId: string) {
+  return PET_SPECIES.find((item) => item.id === speciesId) || PET_SPECIES[0];
+}
+
+function resolvePetVisual(pet: PetState): { image: string; emoji: string } {
+  const species = getPetById(pet.speciesId);
+  return {
+    image: species.images[pet.form] || "",
+    emoji: species.emojis[pet.form] || "🐾",
+  };
+}
+
+function petMoodText(mood: number): string {
+  if (mood >= 80) return "超开心";
+  if (mood >= 60) return "心情不错";
+  if (mood >= 40) return "一般";
+  if (mood >= 20) return "有点低落";
+  return "需要陪伴";
+}
+
+function evolveForm(form: PetForm): PetForm {
+  const index = PET_FORMS.indexOf(form);
+  const nextIndex = Math.min(PET_FORMS.length - 1, index + 1);
+  return PET_FORMS[nextIndex];
+}
+
+function hoursSince(lastAt: string, now = new Date()): number {
+  const base = toDate(lastAt);
+  const diff = now.getTime() - base.getTime();
+  if (diff <= 0) return 0;
+  return Math.floor(diff / 3600000);
+}
+
+function pushPetHistory(pet: PetState, action: PetActionId | "decay", text: string, at = new Date()): PetState {
+  const item = {
+    ts: at.toISOString(),
+    action,
+    text,
+    hunger: pet.hunger,
+    mood: pet.mood,
+    growth: pet.growth,
+    form: pet.form,
+  };
+  return {
+    ...pet,
+    history: [item, ...pet.history].slice(0, PET_HISTORY_LIMIT),
+  };
+}
+
+function getUnlockStatus(level: number, actionId: PetActionId): { unlocked: boolean; needLevel: number } {
+  const rule = LEVEL_UNLOCKS.find((item) => item.kind === "action" && item.id === actionId);
+  const needLevel = rule?.level || 1;
+  return {
+    unlocked: level >= needLevel,
+    needLevel,
+  };
+}
+
+function applyPetDecay(pet: PetState, now = new Date()): PetState {
+  const elapsedHours = hoursSince(pet.lastDecayAt, now);
+  if (elapsedHours <= 0) return pet;
+  const nextHunger = clampStat(pet.hunger + elapsedHours * PET_DECAY_HUNGER_PER_HOUR);
+  const nextMood = clampStat(pet.mood - elapsedHours * PET_DECAY_MOOD_PER_HOUR);
+  const base = {
+    ...pet,
+    hunger: nextHunger,
+    mood: nextMood,
+    lastDecayAt: now.toISOString(),
+  };
+  return pushPetHistory(base, "decay", `时间流逝 ${elapsedHours} 小时，饥饿和心情发生变化`, now);
+}
+
+function openPetDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = window.indexedDB.open(PET_DB_NAME, PET_DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PET_DB_STORE)) {
+        db.createObjectStore(PET_DB_STORE, { keyPath: "childId" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("open indexeddb failed"));
+  });
+}
+
+function savePetSnapshot(record: PetSnapshotRecord): Promise<void> {
+  return new Promise((resolve, reject) => {
+    openPetDb()
+      .then((db) => {
+        const tx = db.transaction(PET_DB_STORE, "readwrite");
+        const store = tx.objectStore(PET_DB_STORE);
+        store.put(record);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error || new Error("save pet snapshot failed"));
+        };
+      })
+      .catch(reject);
+  });
+}
+
+function loadPetSnapshots(): Promise<Record<string, PetState>> {
+  return new Promise((resolve, reject) => {
+    openPetDb()
+      .then((db) => {
+        const tx = db.transaction(PET_DB_STORE, "readonly");
+        const store = tx.objectStore(PET_DB_STORE);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          const rows = (req.result as PetSnapshotRecord[]) || [];
+          const map: Record<string, PetState> = {};
+          rows.forEach((row) => {
+            map[row.childId] = normalizePet(row.pet);
+          });
+          db.close();
+          resolve(map);
+        };
+        req.onerror = () => {
+          db.close();
+          reject(req.error || new Error("load pet snapshots failed"));
+        };
+      })
+      .catch(reject);
+  });
+}
+
 export default function HomePage() {
   const categories = useMemo(() => Object.keys(TEMPLATE_LIBRARY), []);
   const [activeCategory, setActiveCategory] = useState<string>("热门");
-  const [state, setState] = useState<AppData>(() => loadData());
-  const [newChildName, setNewChildName] = useState<string>("");
+  const [state, setState] = useState<AppData>(() => structuredClone(DEFAULT_DATA));
+  const [bootstrapped, setBootstrapped] = useState<boolean>(false);
+  const [petFx, setPetFx] = useState<PetFx>("");
   const newChildNameRef = useRef<HTMLInputElement | null>(null);
+  const lastAddTouchAtRef = useRef<number>(0);
   const [newHabitPoints, setNewHabitPoints] = useState<string>("5");
   const [newRewardName, setNewRewardName] = useState<string>("");
   const [newRewardPoints, setNewRewardPoints] = useState<string>("20");
@@ -369,8 +528,87 @@ export default function HomePage() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  }, [state]);
+    const timer = window.setTimeout(() => {
+      setState(loadData());
+      setBootstrapped(true);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!bootstrapped || typeof window === "undefined" || !window.indexedDB) return;
+    let canceled = false;
+    loadPetSnapshots()
+      .then((snapshotMap) => {
+        if (canceled) return;
+        setState((prev) => ({
+          ...prev,
+          children: prev.children.map((child) => {
+            const snapshot = snapshotMap[child.id];
+            if (!snapshot) return child;
+            return {
+              ...child,
+              pet: normalizePet(snapshot),
+            };
+          }),
+        }));
+      })
+      .catch(() => {
+        // no-op
+      });
+
+    return () => {
+      canceled = true;
+    };
+  }, [bootstrapped]);
+
+  useEffect(() => {
+    if (!bootstrapped || typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore storage errors in private/webview modes; keep in-memory state usable.
+    }
+  }, [bootstrapped, state]);
+
+  useEffect(() => {
+    if (!bootstrapped || typeof window === "undefined" || !window.indexedDB) return;
+    state.children.forEach((child) => {
+      void savePetSnapshot({
+        childId: child.id,
+        pet: child.pet,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {
+        // no-op
+      });
+    });
+  }, [bootstrapped, state.children]);
+
+  useEffect(() => {
+    const tick = () => {
+      setState((prev) => {
+        let changed = false;
+        const children = prev.children.map((child) => {
+          const decayed = applyPetDecay(child.pet);
+          if (decayed === child.pet) return child;
+          changed = true;
+          return {
+            ...child,
+            pet: decayed,
+          };
+        });
+        return changed ? { ...prev, children } : prev;
+      });
+    };
+
+    tick();
+    const timer = window.setInterval(tick, 60000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const activeChild = useMemo(() => {
     return state.children.find((child) => child.id === state.activeChildId) || state.children[0] || createDefaultChild();
@@ -381,6 +619,36 @@ export default function HomePage() {
   const toNext = level * 20 - activeChild.points;
   const progress = Math.max(0, Math.min(100, ((activeChild.points - currentBase) / 20) * 100));
   const doneToday = doneCountOfToday(activeChild);
+  const activePet = activeChild.pet;
+  const activePetMeta = getPetById(activePet.speciesId);
+  const activePetVisual = resolvePetVisual(activePet);
+  const petMoodLabel = petMoodText(activePet.mood);
+  const unlockedPets = PET_SPECIES.filter((pet) => level >= pet.unlockLevel);
+  const unlockedRules = LEVEL_UNLOCKS.filter((item) => level >= item.level);
+  const nextRule = LEVEL_UNLOCKS.find((item) => level < item.level);
+  const interactUnlock = getUnlockStatus(level, "interact");
+  const feedUnlock = getUnlockStatus(level, "feed");
+  const evolveUnlock = getUnlockStatus(level, "evolve");
+  const [brokenPetImages, setBrokenPetImages] = useState<Record<string, true>>({});
+
+  function petImageKey(speciesId: string, form: PetForm): string {
+    return `${speciesId}:${form}`;
+  }
+
+  function isPetImageBroken(speciesId: string, form: PetForm): boolean {
+    return Boolean(brokenPetImages[petImageKey(speciesId, form)]);
+  }
+
+  function markPetImageBroken(speciesId: string, form: PetForm): void {
+    const key = petImageKey(speciesId, form);
+    setBrokenPetImages((prev) => {
+      if (prev[key]) return prev;
+      return {
+        ...prev,
+        [key]: true,
+      };
+    });
+  }
 
   function updateActiveChild(updater: (child: ChildProfile) => ChildProfile): void {
     setState((prev) => {
@@ -394,6 +662,98 @@ export default function HomePage() {
         children: nextChildren,
       };
     });
+  }
+
+  function setActivePetSpecies(speciesId: string): void {
+    if (!unlockedPets.some((pet) => pet.id === speciesId)) {
+      window.alert("该宠物尚未解锁");
+      return;
+    }
+    updateActiveChild((child) => ({
+      ...child,
+      pet: {
+        ...child.pet,
+        speciesId,
+      },
+    }));
+  }
+
+  function performPetAction(action: PetActionId): void {
+    const unlock = getUnlockStatus(level, action);
+    if (!unlock.unlocked) {
+      window.alert(`Lv.${unlock.needLevel} 解锁该动作`);
+      return;
+    }
+
+    updateActiveChild((child) => {
+      const now = new Date();
+      const petBase = applyPetDecay(child.pet, now);
+      let petNext = petBase;
+
+      if (action === "interact") {
+        const nextMood = clampStat(petBase.mood + 18);
+        const nextHunger = clampStat(petBase.hunger + 6);
+        const nextGrowth = petBase.growth + 6;
+        petNext = {
+          ...petBase,
+          mood: nextMood,
+          hunger: nextHunger,
+          growth: nextGrowth,
+        };
+        petNext = pushPetHistory(petNext, "interact", "互动成功，心情明显变好", now);
+      }
+
+      if (action === "feed") {
+        const feedBonus = level >= 4 ? 12 : 0;
+        const nextMood = clampStat(petBase.mood + 10);
+        const nextHunger = clampStat(petBase.hunger - 28);
+        const nextGrowth = petBase.growth + 10 + feedBonus;
+        petNext = {
+          ...petBase,
+          mood: nextMood,
+          hunger: nextHunger,
+          growth: nextGrowth,
+        };
+        petNext = pushPetHistory(
+          petNext,
+          "feed",
+          level >= 4 ? "喂食完成，零食箱加成生效" : "喂食完成，饥饿下降",
+          now
+        );
+      }
+
+      if (action === "evolve") {
+        if (petBase.growth < PET_GROWTH_FOR_EVOLVE) {
+          window.alert(`成长值达到 ${PET_GROWTH_FOR_EVOLVE} 才能进化`);
+          return child;
+        }
+        if (petBase.form === "进化体") {
+          window.alert("当前已是最高形态");
+          return child;
+        }
+
+        const nextForm = evolveForm(petBase.form);
+        const nextGrowth = Math.max(0, petBase.growth - PET_GROWTH_FOR_EVOLVE);
+        petNext = {
+          ...petBase,
+          form: nextForm,
+          growth: nextGrowth,
+          mood: clampStat(petBase.mood + 20),
+          hunger: clampStat(petBase.hunger + 8),
+        };
+        petNext = pushPetHistory(petNext, "evolve", `成功进化到${nextForm}`, now);
+      }
+
+      return {
+        ...child,
+        pet: petNext,
+      };
+    });
+
+    setPetFx(action);
+    window.setTimeout(() => {
+      setPetFx("");
+    }, 520);
   }
 
   function hasHabit(name: string): boolean {
@@ -418,9 +778,10 @@ export default function HomePage() {
 
   function updateStreak(child: ChildProfile): ChildProfile {
     const today = getToday();
-    const base = new Date(`${today}T00:00:00`);
+    const base = new Date();
+    base.setHours(0, 0, 0, 0);
     base.setDate(base.getDate() - 1);
-    const yesterday = base.toISOString().slice(0, 10);
+    const yesterday = toDateKey(base);
 
     if (child.lastCheckDate === today) return child;
 
@@ -583,10 +944,8 @@ export default function HomePage() {
     });
   }
 
-  function addChild(e?: FormEvent): void {
-    if (e) e.preventDefault();
-
-    const liveValue = newChildNameRef.current?.value ?? newChildName;
+  function addChild(): void {
+    const liveValue = newChildNameRef.current?.value ?? "";
     const typedName = liveValue.trim();
 
     setState((prev) => {
@@ -599,7 +958,10 @@ export default function HomePage() {
         suffix += 1;
       }
 
-      const id = `c${Date.now()}${Math.floor(Math.random() * 1000)}`;
+      const id =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `c${crypto.randomUUID()}`
+          : `c${Date.now()}${Math.floor(Math.random() * 1000000)}`;
       const newChild = createDefaultChild(id, name);
       return {
         ...prev,
@@ -608,11 +970,21 @@ export default function HomePage() {
       };
     });
 
-    setNewChildName("");
     if (newChildNameRef.current) {
       newChildNameRef.current.value = "";
       newChildNameRef.current.focus();
     }
+  }
+
+  function handleAddChildClick(): void {
+    if (Date.now() - lastAddTouchAtRef.current < 450) return;
+    addChild();
+  }
+
+  function handleAddChildTouchEnd(e: TouchEvent<HTMLButtonElement>): void {
+    e.preventDefault();
+    lastAddTouchAtRef.current = Date.now();
+    addChild();
   }
 
   function removeChild(childId: string): void {
@@ -644,7 +1016,7 @@ export default function HomePage() {
     () => activeChild.history.filter((h) => h.kind === "complete"),
     [activeChild.history]
   );
-  const completedTodayItems = completeHistory.filter((h) => h.ts.slice(0, 10) === getToday());
+  const completedTodayItems = completeHistory.filter((h) => toDateKey(toDate(h.ts)) === getToday());
   const focusWindow = useMemo(() => getFocusWindow(focusRange, focusOffset), [focusOffset, focusRange]);
   const focusHistory = useMemo(() => {
     const startMs = focusWindow.start.getTime();
@@ -743,27 +1115,31 @@ export default function HomePage() {
             </div>
             <div className="name-wrap">
               <label htmlFor="newChildName">添加小朋友</label>
-              <form onSubmit={addChild}>
+              <div>
                 <div className="inline-actions">
                   <input
                     ref={newChildNameRef}
                     id="newChildName"
                     type="text"
                     placeholder="例如：小米"
-                    value={newChildName}
-                    onChange={(e) => setNewChildName(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
-                        addChild(e);
+                        e.preventDefault();
+                        addChild();
                       }
                     }}
                   />
-                  <button type="submit" className="btn-primary btn-small">
+                  <button
+                    type="button"
+                    className="btn-primary btn-small"
+                    onClick={handleAddChildClick}
+                    onTouchEnd={handleAddChildTouchEnd}
+                  >
                     添加
                   </button>
                 </div>
                 <div className="tiny">已添加 {state.children.length} 位，留空会自动命名，重名会自动加编号</div>
-              </form>
+              </div>
             </div>
           </div>
         </div>
@@ -890,6 +1266,150 @@ export default function HomePage() {
         </div>
       </section>
 
+      <section className="card panel pet-panel">
+        <div className="row">
+          <h2>宠物养成</h2>
+          <span className="pill-tip">规则引擎：按等级解锁宠物、道具、动作</span>
+        </div>
+        <div className="pet-layout">
+          <div className="pet-showcase">
+            <div className={`pet-avatar ${petFx ? `is-${petFx}` : ""}`} aria-live="polite">
+              {!isPetImageBroken(activePetMeta.id, activePet.form) && activePetVisual.image ? (
+                <Image
+                  src={activePetVisual.image}
+                  alt={`${activePetMeta.name}${activePet.form}`}
+                  className="pet-avatar-image"
+                  width={300}
+                  height={300}
+                  onError={() => markPetImageBroken(activePetMeta.id, activePet.form)}
+                />
+              ) : (
+                <span>{activePetVisual.emoji}</span>
+              )}
+            </div>
+            <div className="pet-meta">
+              <strong>{activePetMeta.name}</strong>
+              <span>{activePet.form} · {petMoodLabel}</span>
+            </div>
+            <div className="pet-species-list">
+              {PET_SPECIES.map((item) => {
+                const unlocked = level >= item.unlockLevel;
+                const active = item.id === activePet.speciesId;
+                const previewImage = item.images[activePet.form];
+                const broken = isPetImageBroken(item.id, activePet.form);
+                return (
+                  <button
+                    key={item.id}
+                    className={`pet-species-btn${active ? " active" : ""}`}
+                    disabled={!unlocked}
+                    title={unlocked ? `切换到${item.name}` : `Lv.${item.unlockLevel} 解锁`}
+                    onClick={() => setActivePetSpecies(item.id)}
+                  >
+                    {!broken && previewImage ? (
+                      <Image
+                        src={previewImage}
+                        alt={`${item.name}${activePet.form}`}
+                        className="pet-species-thumb"
+                        width={38}
+                        height={38}
+                        onError={() => markPetImageBroken(item.id, activePet.form)}
+                      />
+                    ) : (
+                      <span>{item.emojis[activePet.form]}</span>
+                    )}
+                    <span>{item.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="pet-stats">
+            <div className="pet-stat">
+              <div className="row">
+                <span>饥饿</span>
+                <span>{activePet.hunger}/100</span>
+              </div>
+              <div className="pet-bar-track">
+                <div className="pet-bar hunger" style={{ width: `${activePet.hunger}%` }} />
+              </div>
+            </div>
+            <div className="pet-stat">
+              <div className="row">
+                <span>心情</span>
+                <span>{activePet.mood}/100</span>
+              </div>
+              <div className="pet-bar-track">
+                <div className="pet-bar mood" style={{ width: `${activePet.mood}%` }} />
+              </div>
+            </div>
+            <div className="pet-stat">
+              <div className="row">
+                <span>成长值</span>
+                <span>{activePet.growth}</span>
+              </div>
+              <div className="pet-bar-track">
+                <div
+                  className="pet-bar growth"
+                  style={{ width: `${Math.min(100, (activePet.growth / PET_GROWTH_FOR_EVOLVE) * 100)}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="pet-actions">
+          <button
+            className={interactUnlock.unlocked ? "btn-ok" : "btn-ghost"}
+            disabled={!interactUnlock.unlocked}
+            title={interactUnlock.unlocked ? "和宠物互动" : `Lv.${interactUnlock.needLevel} 解锁`}
+            onClick={() => performPetAction("interact")}
+          >
+            互动
+          </button>
+          <button
+            className={feedUnlock.unlocked ? "btn-primary" : "btn-ghost"}
+            disabled={!feedUnlock.unlocked}
+            title={feedUnlock.unlocked ? "喂食减少饥饿" : `Lv.${feedUnlock.needLevel} 解锁`}
+            onClick={() => performPetAction("feed")}
+          >
+            喂食
+          </button>
+          <button
+            className={evolveUnlock.unlocked ? "btn-warn" : "btn-ghost"}
+            disabled={!evolveUnlock.unlocked}
+            title={evolveUnlock.unlocked ? "成长值达标可进化" : `Lv.${evolveUnlock.needLevel} 解锁`}
+            onClick={() => performPetAction("evolve")}
+          >
+            进化
+          </button>
+          <span className="tiny">定时衰减：每小时饥饿 +{PET_DECAY_HUNGER_PER_HOUR}，心情 -{PET_DECAY_MOOD_PER_HOUR}</span>
+        </div>
+
+        <div className="pet-unlock-wrap">
+          <div className="pet-unlock-head row">
+            <h3>等级解锁</h3>
+            <span className="tiny">
+              {nextRule ? `下一个：Lv.${nextRule.level} 解锁「${nextRule.name}」` : "全部规则已解锁"}
+            </span>
+          </div>
+          <div className="pet-unlock-list">
+            {LEVEL_UNLOCKS.map((rule) => {
+              const unlocked = level >= rule.level;
+              return (
+                <div key={`${rule.kind}-${rule.id}`} className={`pet-unlock-item${unlocked ? " active" : ""}`}>
+                  <span className="pet-unlock-level">Lv.{rule.level}</span>
+                  <strong>{rule.name}</strong>
+                  <span>{rule.desc}</span>
+                  <em>{unlocked ? "已解锁" : "未解锁"}</em>
+                </div>
+              );
+            })}
+          </div>
+          <div className="tiny">已解锁 {unlockedRules.length}/{LEVEL_UNLOCKS.length} 条规则，宠物 {unlockedPets.length}/{PET_SPECIES.length} 只</div>
+        </div>
+      </section>
+
       <section className="main">
         <article className="card panel">
           <div className="row">
@@ -917,7 +1437,7 @@ export default function HomePage() {
             <button className="btn-primary" onClick={addHabitManually}>添加</button>
           </div>
 
-          <div className="habit-list">
+          <div className={`habit-list${activeChild.habits.length >= 6 ? " history-scroll" : ""}`}>
             {activeChild.habits.map((h) => {
               const done = h.completedDate === getToday();
               return (
@@ -971,7 +1491,7 @@ export default function HomePage() {
             </div>
             <button type="submit" className="btn-primary">新增奖品</button>
           </form>
-          <div className="reward-list">
+          <div className={`reward-list${state.rewards.length >= 6 ? " reward-scroll" : ""}`}>
             {state.rewards.length === 0 ? (
               <div className="history-empty">还没有奖品，先新增一个吧。</div>
             ) : null}
@@ -1010,7 +1530,7 @@ export default function HomePage() {
             <button className="btn-ghost" onClick={goNewDay}>切到新的一天</button>
           </div>
           <div className="line" />
-          <div className="history-list">
+          <div className={`history-list${completedTodayItems.length >= 6 ? " history-scroll" : ""}`}>
             {completedTodayItems.length === 0 ? (
               <div className="history-empty">今天还没有完成任务，先去打卡一个习惯吧。</div>
             ) : (
@@ -1034,6 +1554,32 @@ export default function HomePage() {
                       <span className="log-date">{h.date}</span>
                       <span className="log-clock">{h.time}</span>
                     </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="line" />
+          <div className="row">
+            <h3>宠物动态</h3>
+            <span className="tiny">仅展示最近 20 条</span>
+          </div>
+          <div className={`history-list${activePet.history.length >= 6 ? " history-scroll" : ""}`}>
+            {activePet.history.length === 0 ? (
+              <div className="history-empty">还没有宠物动态，先去互动一下吧。</div>
+            ) : (
+              activePet.history.slice(0, 20).map((item, idx) => (
+                <div className="log-item" key={`${item.ts}-${idx}`}>
+                  <div className="row">
+                    <strong>{item.text}</strong>
+                    <span className="tiny">{toDate(item.ts).toLocaleString("zh-CN")}</span>
+                  </div>
+                  <div className="row">
+                    <span className="tiny">饥饿 {item.hunger}</span>
+                    <span className="tiny">心情 {item.mood}</span>
+                    <span className="tiny">成长 {item.growth}</span>
+                    <span className="tiny">{item.form}</span>
                   </div>
                 </div>
               ))

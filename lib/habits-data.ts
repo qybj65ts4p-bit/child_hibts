@@ -1,5 +1,8 @@
 ﻿export const STORAGE_KEY = "child_habit_points_v1";
 
+export const PET_FORMS = ["幼年体", "成长期", "进化体"] as const;
+export type PetForm = (typeof PET_FORMS)[number];
+
 export type Habit = {
   id: string;
   emoji: string;
@@ -26,6 +29,102 @@ export type HistoryItem = {
   points?: number;
 };
 
+export type PetActionId = "interact" | "feed" | "evolve";
+export type UnlockKind = "pet" | "item" | "action";
+
+export type PetHistoryItem = {
+  ts: string;
+  action: PetActionId | "decay";
+  text: string;
+  hunger: number;
+  mood: number;
+  growth: number;
+  form: PetForm;
+};
+
+export type PetState = {
+  speciesId: string;
+  hunger: number;
+  mood: number;
+  growth: number;
+  form: PetForm;
+  lastDecayAt: string;
+  history: PetHistoryItem[];
+};
+
+export type LevelUnlockRule = {
+  level: number;
+  kind: UnlockKind;
+  id: string;
+  name: string;
+  desc: string;
+};
+
+export type PetSpecies = {
+  id: string;
+  name: string;
+  unlockLevel: number;
+  emojis: Record<PetForm, string>;
+  images: Record<PetForm, string>;
+};
+
+export const PET_SPECIES: PetSpecies[] = [
+  {
+    id: "seedling",
+    name: "豆芽兽",
+    unlockLevel: 1,
+    emojis: {
+      幼年体: "🌱",
+      成长期: "🌿",
+      进化体: "🌳",
+    },
+    images: {
+      幼年体: "/pets/pet-seedling-baby.png",
+      成长期: "/pets/pet-seedling-growth.png",
+      进化体: "/pets/pet-seedling-evolved.png",
+    },
+  },
+  {
+    id: "sparkfox",
+    name: "闪电狐",
+    unlockLevel: 4,
+    emojis: {
+      幼年体: "🦊",
+      成长期: "🐺",
+      进化体: "🐉",
+    },
+    images: {
+      幼年体: "/pets/pet-sparkfox-baby.png",
+      成长期: "/pets/pet-sparkfox-growth.png",
+      进化体: "/pets/pet-sparkfox-evolved.png",
+    },
+  },
+  {
+    id: "mistbird",
+    name: "雾羽鸟",
+    unlockLevel: 7,
+    emojis: {
+      幼年体: "🐣",
+      成长期: "🕊️",
+      进化体: "🦚",
+    },
+    images: {
+      幼年体: "/pets/pet-mistbird-baby.png",
+      成长期: "/pets/pet-mistbird-growth.png",
+      进化体: "/pets/pet-mistbird-evolved.png",
+    },
+  },
+];
+
+export const LEVEL_UNLOCKS: LevelUnlockRule[] = [
+  { level: 1, kind: "pet", id: "seedling", name: "豆芽兽", desc: "初始宠物已加入" },
+  { level: 2, kind: "action", id: "interact", name: "互动", desc: "可以和宠物玩耍互动" },
+  { level: 3, kind: "action", id: "feed", name: "喂食", desc: "解锁喂食，降低饥饿值" },
+  { level: 4, kind: "item", id: "snack_box", name: "零食箱", desc: "喂食额外增加成长值" },
+  { level: 5, kind: "action", id: "evolve", name: "进化", desc: "当成长值达标可进化形态" },
+  { level: 7, kind: "pet", id: "mistbird", name: "雾羽鸟", desc: "解锁新宠物" },
+];
+
 export type AppData = {
   activeChildId: string;
   children: ChildProfile[];
@@ -40,6 +139,7 @@ export type ChildProfile = {
   lastCheckDate: string;
   habits: Habit[];
   history: HistoryItem[];
+  pet: PetState;
 };
 
 export type TemplateItem = {
@@ -185,6 +285,18 @@ function defaultRewards(): Reward[] {
   ];
 }
 
+export function createDefaultPet(speciesId = PET_SPECIES[0].id): PetState {
+  return {
+    speciesId,
+    hunger: 20,
+    mood: 80,
+    growth: 0,
+    form: "幼年体",
+    lastDecayAt: new Date().toISOString(),
+    history: [],
+  };
+}
+
 export function createDefaultChild(id = "c1", childName = "小朋友"): ChildProfile {
   return {
     id,
@@ -193,7 +305,8 @@ export function createDefaultChild(id = "c1", childName = "小朋友"): ChildPro
     streak: 0,
     lastCheckDate: "",
     habits: defaultHabits(),
-    history: []
+    history: [],
+    pet: createDefaultPet(),
   };
 }
 
@@ -213,6 +326,48 @@ export function normalizeHabit(raw: Partial<Habit> & { name?: string }): Habit {
   };
 }
 
+function normalizePetHistory(raw: unknown): PetHistoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => item as Partial<PetHistoryItem>)
+    .map((item) => {
+      const action =
+        item.action === "feed" || item.action === "interact" || item.action === "evolve" || item.action === "decay"
+          ? item.action
+          : "interact";
+      const form = PET_FORMS.includes(item.form as PetForm) ? (item.form as PetForm) : "幼年体";
+      return {
+        ts: typeof item.ts === "string" ? item.ts : new Date().toISOString(),
+        action,
+        text: typeof item.text === "string" && item.text.trim() ? item.text : "宠物状态变化",
+        hunger: Math.min(100, Math.max(0, Math.floor(Number(item.hunger) || 0))),
+        mood: Math.min(100, Math.max(0, Math.floor(Number(item.mood) || 0))),
+        growth: Math.max(0, Math.floor(Number(item.growth) || 0)),
+        form,
+      };
+    })
+    .slice(0, 80);
+}
+
+export function normalizePet(raw: Partial<PetState> | undefined): PetState {
+  const fallback = createDefaultPet();
+  const form = PET_FORMS.includes(raw?.form as PetForm) ? (raw?.form as PetForm) : fallback.form;
+  const speciesId =
+    typeof raw?.speciesId === "string" && PET_SPECIES.some((pet) => pet.id === raw.speciesId)
+      ? raw.speciesId
+      : fallback.speciesId;
+
+  return {
+    speciesId,
+    hunger: Math.min(100, Math.max(0, Math.floor(Number(raw?.hunger) || fallback.hunger))),
+    mood: Math.min(100, Math.max(0, Math.floor(Number(raw?.mood) || fallback.mood))),
+    growth: Math.max(0, Math.floor(Number(raw?.growth) || fallback.growth)),
+    form,
+    lastDecayAt: typeof raw?.lastDecayAt === "string" ? raw.lastDecayAt : fallback.lastDecayAt,
+    history: normalizePetHistory(raw?.history),
+  };
+}
+
 export function normalizeChild(raw: Partial<ChildProfile> & { childName?: string }): ChildProfile {
   const name = String(raw.childName || "小朋友").trim() || "小朋友";
   const habits = Array.isArray(raw.habits) ? raw.habits.map((h) => normalizeHabit(h as Partial<Habit>)) : defaultHabits();
@@ -224,6 +379,7 @@ export function normalizeChild(raw: Partial<ChildProfile> & { childName?: string
     streak: Math.max(0, Math.floor(Number(raw.streak) || 0)),
     lastCheckDate: typeof raw.lastCheckDate === "string" ? raw.lastCheckDate : "",
     habits,
-    history: Array.isArray(raw.history) ? raw.history : []
+    history: Array.isArray(raw.history) ? raw.history : [],
+    pet: normalizePet(raw.pet),
   };
 }
